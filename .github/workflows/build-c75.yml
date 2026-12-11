@@ -1,0 +1,122 @@
+name: Build Single-Flash OpenWrt 25.12.6 (C-75)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync \
+            swig unzip zlib1g-dev file wget curl zstd
+
+      - name: Clone OpenWrt v25.12.6
+        run: |
+          git clone --depth 1 --branch v25.12.6 https://github.com/openwrt/openwrt.git
+
+      - name: Patch AirTight C-75 for single-flash (15936k firmware on spi0.0)
+        working-directory: openwrt
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          def remove_block(text, pattern):
+              m = re.search(pattern, text)
+              assert m, f"Block not found: {pattern}"
+              start = m.start()
+              brace = text.find("{", start)
+              assert brace != -1
+              depth = 0
+              i = brace
+              while i < len(text):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end = i + 1
+                          while end < len(text) and text[end] in " \t;":
+                              end += 1
+                          if end < len(text) and text[end] == "\n":
+                              end += 1
+                          return text[:start] + text[end:]
+                  i += 1
+              raise RuntimeError(f"Unclosed block for {pattern}")
+
+          dts_path = Path("target/linux/ath79/dts/qca9550_airtight_c-75.dts")
+          dts = dts_path.read_text()
+          dts = remove_block(dts, r'(?m)^[ \t]*(?:[A-Za-z0-9_]+:\s*)?virtual[_-]flash\s*\{')
+          dts = remove_block(dts, r'(?m)^[ \t]*(?:[A-Za-z0-9_]+:\s*)?flash@1\s*\{')
+          dts, n = re.subn(
+              r'(?m)^([ \t]*)(?:fwconcat0:\s*)?partition@60000\s*\{[^}]*label\s*=\s*"fwconcat0"[^}]*\};',
+              r'\1partition@60000 {\n\1\tcompatible = "denx,uimage";\n\1\tlabel = "firmware";\n\1\treg = <0x060000 0xf90000>;\n\1};',
+              dts,
+              count=1,
+          )
+          assert n == 1, "fwconcat0 partition@60000 block not found"
+          for forbidden in ("virtual_flash", "mtd-concat", "fwconcat0", "fwconcat1", "flash@1"):
+              assert forbidden not in dts, f"Unexpected leftover in DTS: {forbidden}"
+          assert 'label = "firmware";' in dts
+          assert 'compatible = "denx,uimage";' in dts
+          assert 'label = "art";' in dts
+          dts_path.write_text(dts)
+
+          mk_path = Path("target/linux/ath79/image/generic.mk")
+          mk = mk_path.read_text()
+          m = re.search(r'(?ms)^define Device/airtight_c-75\n.*?^endef\n', mk)
+          assert m, "Device/airtight_c-75 block not found in generic.mk"
+          blk = m.group(0)
+          blk2, n1 = re.subn(r'(?m)^([ \t]*IMAGE_SIZE\s*:=\s*)\S+', r'\g<1>15936k', blk, count=1)
+          assert n1 == 1, "IMAGE_SIZE not found in airtight_c-75 block"
+          blk2 = re.sub(r'(?m)^[ \t]*KERNEL_SIZE\s*:=.*\n', '', blk2)
+          mk = mk[:m.start()] + blk2 + mk[m.end():]
+          mk_path.write_text(mk)
+          EOF
+          git diff
+
+      - name: Update feeds and configure target + LuCI
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat <<'EOF' > .config
+          CONFIG_TARGET_ath79=y
+          CONFIG_TARGET_ath79_generic=y
+          CONFIG_TARGET_ath79_generic_DEVICE_airtight_c-75=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci=y
+          EOF
+          make defconfig
+
+      - name: Download sources and compile
+        working-directory: openwrt
+        run: |
+          make download -j8
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify built images
+        working-directory: openwrt/bin/targets/ath79/generic
+        run: |
+          ls -lh *airtight_c-75*.bin sha256sums
+          test -n "$(ls *airtight_c-75*initramfs-kernel.bin)"
+          test -n "$(ls *airtight_c-75*squashfs-sysupgrade.bin)"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: c75-openwrt-25.12.6-single-flash
+          path: |
+            openwrt/bin/targets/ath79/generic/*airtight_c-75*.bin
+            openwrt/bin/targets/ath79/generic/sha256sums
